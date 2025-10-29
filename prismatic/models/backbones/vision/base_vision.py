@@ -8,10 +8,13 @@ We also define the generic TimmViTBackbone class here, providing a default inter
 Transformer model for feature extraction.
 """
 
+import os
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Callable, Dict, Optional, Protocol, Tuple, Union
+from pathlib import Path
+from typing import Any, Callable, Dict, Optional, Protocol, Sequence, Tuple, Union
 
 import timm
 import torch
@@ -21,6 +24,105 @@ from PIL.Image import Image
 from timm.models.vision_transformer import Block, VisionTransformer
 from torch.distributed.fsdp.wrap import _module_wrap_policy, _or_policy, transformer_auto_wrap_policy
 from torchvision.transforms import Compose, Resize
+
+from prismatic.overwatch import initialize_overwatch
+
+
+overwatch = initialize_overwatch(__name__)
+
+
+def _sanitize_identifier(identifier: str) -> str:
+    """Convert an arbitrary identifier to an ENV-friendly token."""
+
+    return re.sub(r"[^A-Z0-9]", "_", identifier.upper())
+
+
+def _coerce_checkpoint_path(path: Path) -> Optional[Path]:
+    """Given a path from the environment, resolve it to a concrete checkpoint file if possible."""
+
+    if path.is_file():
+        return path
+
+    if path.is_dir():
+        ordered_candidates = [
+            path / "model.safetensors",
+            path / "pytorch_model.bin",
+            path / "open_clip_pytorch_model.bin",
+            path / "checkpoint.pt",
+        ]
+
+        for pattern in ("*.safetensors", "*.bin", "*.pt", "*.pth", "*.ckpt"):
+            ordered_candidates.extend(sorted(path.glob(pattern)))
+
+        for candidate in ordered_candidates:
+            if candidate.exists():
+                return candidate
+
+    return None
+
+
+def _resolve_checkpoint_override(aliases: Sequence[str]) -> Tuple[Optional[Path], Optional[str]]:
+    """Resolve a local checkpoint override for any of the provided aliases."""
+
+    attempted: Dict[str, str] = {}
+    for alias in aliases:
+        env_key = f"EMBODIED_COT_VISION_BACKBONE_{_sanitize_identifier(alias)}"
+        raw_value = os.environ.get(env_key)
+        if raw_value:
+            attempted[env_key] = raw_value
+            candidate = _coerce_checkpoint_path(Path(raw_value).expanduser())
+            if candidate is not None:
+                return candidate, env_key
+
+    shared_dir = os.environ.get("EMBODIED_COT_VISION_BACKBONE_PATH")
+    if shared_dir:
+        attempted["EMBODIED_COT_VISION_BACKBONE_PATH"] = shared_dir
+        candidate = _coerce_checkpoint_path(Path(shared_dir).expanduser())
+        if candidate is not None:
+            return candidate, "EMBODIED_COT_VISION_BACKBONE_PATH"
+
+    for env_key, raw_value in attempted.items():
+        overwatch.warning(
+            "Environment override %s=%s was provided but no checkpoint file was found; falling back to TIMM weights.",
+            env_key,
+            raw_value,
+        )
+
+    return None, None
+
+
+def create_timm_vision_model(
+    vision_identifier: str,
+    timm_identifier: str,
+    default_image_size: int,
+    *,
+    override_act_layer: Optional[str] = None,
+    extra_env_aliases: Sequence[str] = (),
+) -> VisionTransformer:
+    """Materialize a TIMM vision backbone, optionally overriding weights via environment variables."""
+
+    checkpoint_path, source_env = _resolve_checkpoint_override(
+        [vision_identifier, timm_identifier, *extra_env_aliases]
+    )
+
+    create_kwargs: Dict[str, Any] = {"num_classes": 0, "img_size": default_image_size}
+    if override_act_layer is not None:
+        create_kwargs["act_layer"] = override_act_layer
+
+    if checkpoint_path is not None:
+        overwatch.info(
+            "Loading TIMM backbone `%s` from local checkpoint `%s` (override via %s)",
+            timm_identifier,
+            checkpoint_path,
+            source_env,
+        )
+        create_kwargs.update({"pretrained": False, "checkpoint_path": str(checkpoint_path)})
+    else:
+        create_kwargs["pretrained"] = True
+
+    featurizer: VisionTransformer = timm.create_model(timm_identifier, **create_kwargs)
+    featurizer.eval()
+    return featurizer
 
 
 # === Utility Functions for Monkey-Patching ===
@@ -105,20 +207,13 @@ class TimmViTBackbone(VisionBackbone, ABC):
         self.override_act_layer = override_act_layer
         self.dtype = torch.bfloat16
 
-        # Initialize Featurizer (ViT) by downloading from HF / TIMM Hub if necessary
-        if self.override_act_layer is None:
-            self.featurizer: VisionTransformer = timm.create_model(
-                self.timm_path_or_url, pretrained=True, num_classes=0, img_size=self.default_image_size
-            )
-        else:
-            self.featurizer: VisionTransformer = timm.create_model(
-                self.timm_path_or_url,
-                pretrained=True,
-                num_classes=0,
-                img_size=self.default_image_size,
-                act_layer=self.override_act_layer,
-            )
-        self.featurizer.eval()
+        # Initialize Featurizer (ViT) -- optionally honoring local checkpoint overrides.
+        self.featurizer: VisionTransformer = create_timm_vision_model(
+            self.identifier,
+            self.timm_path_or_url,
+            self.default_image_size,
+            override_act_layer=self.override_act_layer,
+        )
 
         # Monkey-Patch the `forward()` function of the featurizer to ensure FSDP-compatibility
         #   => Note: By default set `get_intermediate_layers` to return the *SECOND-TO-LAST* layer patches!

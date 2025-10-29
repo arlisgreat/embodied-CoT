@@ -17,6 +17,16 @@ from prismatic.vla.datasets.rlds.utils.data_utils import NormalizationType
 # Initialize Overwatch =>> Wraps `logging.Logger`
 overwatch = initialize_overwatch(__name__)
 
+# Register LIBERO LM-90 automatically when downstream callers reference it. Some
+# deployments mirror the RLDS export without updating the in-repo dataset
+# registry, which would otherwise surface a ``KeyError`` during training.
+if "libero_lm_90" not in OXE_DATASET_CONFIGS and "libero_90_no_noops" in OXE_DATASET_CONFIGS:
+    OXE_DATASET_CONFIGS["libero_lm_90"] = deepcopy(OXE_DATASET_CONFIGS["libero_90_no_noops"])
+    OXE_STANDARDIZATION_TRANSFORMS["libero_lm_90"] = OXE_STANDARDIZATION_TRANSFORMS[
+        "libero_90_no_noops"
+    ]
+    overwatch.info("Registered fallback OXE config for `libero_lm_90`.")
+
 
 def make_oxe_dataset_kwargs(
     dataset_name: str,
