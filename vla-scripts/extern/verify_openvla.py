@@ -81,8 +81,16 @@ def verify_openvla() -> None:
 
         # Run OpenVLA Inference
         start_time = time.time()
-        action = vla.predict_action(**inputs, unnorm_key="bridge_orig", do_sample=False)
-        print(f"\t=>> Time: {time.time() - start_time:.4f} || Action: {action}")
+        prediction = vla.predict_action(**inputs, unnorm_key="bridge_orig", do_sample=False)
+        if isinstance(prediction, tuple):
+            action, generated_ids = prediction
+        else:
+            action = prediction
+            generated_ids = None
+        print(
+            f"\t=>> Time: {time.time() - start_time:.4f} || Action: {action}"
+            + (" || Tokens: %s" % generated_ids.shape if generated_ids is not None else "")
+        )
 
 
 if __name__ == "__main__":

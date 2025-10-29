@@ -15,7 +15,13 @@ from timm.models.vision_transformer import Block, VisionTransformer
 from torch.distributed.fsdp.wrap import _module_wrap_policy, _or_policy, transformer_auto_wrap_policy
 from torchvision.transforms import Compose, Resize
 
-from prismatic.models.backbones.vision.base_vision import ImageTransform, LetterboxPad, VisionBackbone, unpack_tuple
+from prismatic.models.backbones.vision.base_vision import (
+    ImageTransform,
+    LetterboxPad,
+    VisionBackbone,
+    create_timm_vision_model,
+    unpack_tuple,
+)
 
 # Registry =>> Supported DinoCLIP Pairs (as TIMM identifiers)
 DINOCLIP_VISION_BACKBONES = {
@@ -43,15 +49,19 @@ class DinoCLIPViTBackbone(VisionBackbone):
         self.clip_timm_path_or_url = DINOCLIP_VISION_BACKBONES[vision_backbone_id]["clip"]
 
         # Initialize both Featurizers (ViTs) by downloading from HF / TIMM Hub if necessary
-        self.dino_featurizer: VisionTransformer = timm.create_model(
-            self.dino_timm_path_or_url, pretrained=True, num_classes=0, img_size=self.default_image_size
+        self.dino_featurizer: VisionTransformer = create_timm_vision_model(
+            f"{vision_backbone_id}__dino",
+            self.dino_timm_path_or_url,
+            self.default_image_size,
+            extra_env_aliases=(vision_backbone_id,),
         )
-        self.dino_featurizer.eval()
 
-        self.clip_featurizer: VisionTransformer = timm.create_model(
-            self.clip_timm_path_or_url, pretrained=True, num_classes=0, img_size=self.default_image_size
+        self.clip_featurizer: VisionTransformer = create_timm_vision_model(
+            f"{vision_backbone_id}__clip",
+            self.clip_timm_path_or_url,
+            self.default_image_size,
+            extra_env_aliases=(vision_backbone_id,),
         )
-        self.clip_featurizer.eval()
 
         # Monkey-Patch the `forward()` function of the featurizers to ensure FSDP-compatibility
         #   => Note: By default set `get_intermediate_layers` to return the *SECOND-TO-LAST* layer patches!

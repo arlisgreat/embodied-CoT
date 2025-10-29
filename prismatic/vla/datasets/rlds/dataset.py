@@ -9,7 +9,9 @@ import inspect
 import json
 import os
 import shutil
+from dataclasses import dataclass
 from functools import partial
+from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import dlimp as dl
@@ -35,6 +37,100 @@ from prismatic.vla.datasets.rlds.utils.data_utils import (
 overwatch = initialize_overwatch(__name__)
 
 
+@dataclass
+class ReasoningDatasetInfo:
+    local_path: Path
+    repo_id: Optional[str]
+    filename: Optional[str]
+    env_var: Optional[str] = None
+
+    def resolved_path(self) -> Path:
+        """Resolve the path to the reasoning annotations file.
+
+        The environment override can point either to the file itself or to a
+        directory containing the file. This supports workflows where the
+        released Hugging Face bundle is mirrored locally without needing an
+        extra copy in ``~/.cache``.
+        """
+
+        if self.env_var is not None and self.env_var in os.environ:
+            env_path = Path(os.environ[self.env_var]).expanduser()
+            if env_path.is_dir():
+                if self.filename is None:
+                    raise ValueError(
+                        "Environment override for reasoning dataset points to a "
+                        "directory but no filename is registered."
+                    )
+                return env_path / self.filename
+            return env_path
+        return self.local_path.expanduser()
+
+
+REASONING_DATASET_REGISTRY: Dict[str, ReasoningDatasetInfo] = {
+    "bridge": ReasoningDatasetInfo(
+        local_path=Path("~/.cache/reasonings_dataset.json"),
+        repo_id="Embodied-CoT/embodied_features_bridge",
+        filename="embodied_features_bridge.json",
+        env_var="EMBODIED_COT_REASONING_DATASET_BRIDGE",
+    ),
+    "libero": ReasoningDatasetInfo(
+        local_path=Path("~/.cache/reasonings_dataset_libero.json"),
+        repo_id="Embodied-CoT/embodied_features_and_demos_libero",
+        filename="libero_reasonings.json",
+        env_var="EMBODIED_COT_REASONING_DATASET_LIBERO",
+    ),
+}
+
+
+def get_reasoning_dataset_info(dataset_name: str) -> Optional[ReasoningDatasetInfo]:
+    if "bridge" in dataset_name:
+        return REASONING_DATASET_REGISTRY["bridge"]
+    if dataset_name.startswith("libero"):
+        return REASONING_DATASET_REGISTRY["libero"]
+    return None
+
+
+def _find_reasoning_along_data_dir(
+    data_dir: Union[str, Path],
+    dataset_name: str,
+    *,
+    filename: Optional[str],
+) -> Optional[Path]:
+    """Search ``data_dir`` and nearby parents for mirrored reasoning files.
+
+    Users often keep the LIBERO RLDS export and ``libero_reasonings.json`` in the
+    same folder tree (e.g., a local copy of the Hugging Face dataset). When no
+    explicit environment override is provided, attempt to reuse that layout
+    before falling back to downloading from the hub.
+    """
+
+    if filename is None:
+        return None
+
+    data_dir_path = Path(data_dir).expanduser()
+    search_roots = [data_dir_path]
+
+    dataset_root = dataset_name.split(":", 1)[0]
+    search_roots.append(data_dir_path / dataset_root)
+
+    # Also inspect parents (up to the filesystem root) to cover layouts such as
+    # ``<mirror>/libero_reasonings.json`` alongside ``<mirror>/libero_lm_90``.
+    search_roots.extend(data_dir_path.parents)
+
+    seen: set[Path] = set()
+    for root in search_roots:
+        candidate = (root / filename).resolve()
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if candidate.is_file():
+            overwatch.info(
+                "Resolved reasoning annotations for `%s` from `%s`.", dataset_name, candidate
+            )
+            return candidate
+    return None
+
+
 # Configure Tensorflow with *no GPU devices* (to prevent clobber with PyTorch)
 tf.config.set_visible_devices([], "GPU")
 
@@ -57,7 +153,6 @@ def make_dataset_from_rlds(
     action_normalization_mask: Optional[List[bool]] = None,
     num_parallel_reads: int = tf.data.AUTOTUNE,
     num_parallel_calls: int = tf.data.AUTOTUNE,
-    reasoning_dataset_path: str = "~/.cache/reasonings_dataset.json",
 ) -> Tuple[dl.DLataset, dict]:
     """
     This function is responsible for loading a specific RLDS dataset from storage and getting it into a standardized
@@ -133,78 +228,184 @@ def make_dataset_from_rlds(
     if language_key is not None:
         REQUIRED_KEYS.add(language_key)
 
-    if os.path.isfile(reasoning_dataset_path):
-        print(f"Loading from local checkpoint path `{reasoning_dataset_path}`.")
-    else:
-        print(f"Dataset file `{reasoning_dataset_path}` not found, loading from HF.")
+    reasoning_info = get_reasoning_dataset_info(name)
+    if reasoning_info is None:
+        raise ValueError(
+            "Unable to determine reasoning annotations source for dataset "
+            f"`{name}`. Please register the dataset in `REASONING_DATASET_REGISTRY` "
+            "or provide a path via the corresponding environment variable."
+        )
 
+    resolved_reasoning_path = reasoning_info.resolved_path()
+
+    if not resolved_reasoning_path.is_file():
+        fallback_path = _find_reasoning_along_data_dir(
+            data_dir,
+            name,
+            filename=reasoning_info.filename,
+        )
+        if fallback_path is not None:
+            resolved_reasoning_path = fallback_path
+
+    resolved_reasoning_path.parent.mkdir(parents=True, exist_ok=True)
+    if resolved_reasoning_path.is_file():
+        print(f"Loading reasoning annotations from `{resolved_reasoning_path}`.")
+    else:
+        if reasoning_info.repo_id is None or reasoning_info.filename is None:
+            raise FileNotFoundError(
+                "Reasoning annotations file not found locally and no remote source was "
+                f"specified for dataset `{name}`."
+            )
+        print(
+            "Reasoning annotations not found locally; downloading from HF dataset "
+            f"`{reasoning_info.repo_id}`."
+        )
         download_path = hf_hub_download(
-            repo_id="Embodied-CoT/embodied_features_bridge",
-            filename="embodied_features_bridge.json",
+            repo_id=reasoning_info.repo_id,
+            filename=reasoning_info.filename,
             repo_type="dataset",
         )
 
-        shutil.copyfile(download_path, reasoning_dataset_path)
+        shutil.copyfile(download_path, resolved_reasoning_path)
 
-    with open(reasoning_dataset_path, "r") as f:
+    with resolved_reasoning_path.open("r") as f:
         reasoning_dataset = json.load(f)
 
     def make_tf_dict(raw_dict):
         print("Building the reasoning dict...")
-        keys = []
-        values = []
+        keys: list[str] = []
+        values: list[str] = []
+
+        tags = get_cot_tags_list()[:-1]  # exclude ACTION
+        database_keys = get_cot_database_keys()
 
         def reasoning_dict_to_str(d):
-            tags = get_cot_tags_list()[:-1]  # exclude ACTION
-            database_keys = get_cot_database_keys()
-            reasoning_parts = [(tag, d[database_keys[tag]]) for tag in tags]
-
+            reasoning_parts = [(tag, d.get(database_keys[tag], "")) for tag in tags]
             return "@".join(f"{tag}@{part}" for tag, part in reasoning_parts)
 
         has_reasoning = [0, 0]
 
-        for file_name in raw_dict.keys():
-            for episode_id in raw_dict[file_name].keys():
-                if "reasoning" not in raw_dict[file_name][episode_id].keys():
-                    has_reasoning[0] += 1
+        def flatten_plan(plan_field):
+            if isinstance(plan_field, dict):
+                try:
+                    plan_items = [plan_field[k] for k in sorted(plan_field.keys(), key=lambda x: int(x))]
+                except (ValueError, TypeError):
+                    plan_items = list(plan_field.values())
+                return " ".join(str(item) for item in plan_items if item)
+            if isinstance(plan_field, (list, tuple)):
+                return " ".join(str(item) for item in plan_field if item)
+            return str(plan_field) if plan_field is not None else ""
+
+        def populate_from_old_schema(file_name, episode_id, episode_payload):
+            nonlocal has_reasoning
+            if "reasoning" not in episode_payload:
+                has_reasoning[0] += 1
+                return
+            has_reasoning[1] += 1
+
+            trajectory_features = episode_payload.get("features", {}) or {}
+
+            for step_idx, reasoning_dict in episode_payload["reasoning"].items():
+                key = f"{file_name}_{episode_id}_{step_idx}"
+                reasoning_payload = dict(reasoning_dict)
+
+                gripper_lookahead_n = 5  # list this many future positions of the gripper
+
+                reasoning_payload["gripper"] = ""
+                gripper_positions = trajectory_features.get("gripper_position")
+                if gripper_positions is not None:
+                    if 0 <= int(step_idx) < len(gripper_positions):
+                        future_positions: list[float] = []
+                        for j in range(gripper_lookahead_n):
+                            current_index = int(step_idx) + j
+                            if current_index < len(gripper_positions):
+                                future_positions += gripper_positions[current_index]
+                            elif future_positions:
+                                future_positions += future_positions[-2:]
+                            else:
+                                break
+                        reasoning_payload["gripper"] = str(future_positions)
+
+                reasoning_payload["bboxes"] = ""
+                bboxes = trajectory_features.get("bboxes")
+                if bboxes is not None and 0 <= int(step_idx) < len(bboxes):
+                    boxes_list = bboxes[int(step_idx)]
+                    if boxes_list:
+                        reasoning_payload["bboxes"] = ", ".join(
+                            [f"{name} {box!s}" for prob, name, box in boxes_list]
+                        )
+
+                keys.append(key)
+                values.append(reasoning_dict_to_str(reasoning_payload))
+
+        def populate_from_new_schema(file_name, episode_id, episode_payload):
+            nonlocal has_reasoning
+            # episode_payload is expected to be a dict keyed by step ids
+            found_reasoning = False
+            for step_idx, step_payload in episode_payload.items():
+                if not isinstance(step_payload, dict):
                     continue
+
+                reasoning_payload = {
+                    "task": str(step_payload.get("task", "")) if step_payload.get("task") else "",
+                    "plan": flatten_plan(step_payload.get("plan", "")),
+                    "bboxes": str(
+                        step_payload.get("visible_objects")
+                        if step_payload.get("visible_objects") is not None
+                        else step_payload.get("bboxes", "")
+                    ),
+                    "subtask_reason": str(
+                        step_payload.get("subtask_reasoning", step_payload.get("subtask_reason", "")) or ""
+                    ),
+                    "subtask": str(step_payload.get("subtask", "")) or "",
+                    "move_reason": str(
+                        step_payload.get("movement_reasoning", step_payload.get("move_reason", "")) or ""
+                    ),
+                    "move": str(step_payload.get("movement", step_payload.get("move", "")) or ""),
+                    "gripper": str(step_payload.get("gripper", "")) or "",
+                }
+
+                if not any(reasoning_payload.values()):
+                    continue
+
+                found_reasoning = True
+                key = f"{file_name}_{episode_id}_{step_idx}"
+                keys.append(key)
+                values.append(reasoning_dict_to_str(reasoning_payload))
+
+            if found_reasoning:
+                has_reasoning[1] += 1
+            else:
+                has_reasoning[0] += 1
+
+        # Detect schema once so we can branch efficiently.
+        uses_old_schema = False
+        for file_payload in raw_dict.values():
+            for episode_payload in file_payload.values():
+                if isinstance(episode_payload, dict) and "reasoning" in episode_payload:
+                    uses_old_schema = True
+                    break
+            if uses_old_schema:
+                break
+
+        for file_name, file_payload in raw_dict.items():
+            for episode_id, episode_payload in file_payload.items():
+                if uses_old_schema:
+                    populate_from_old_schema(file_name, episode_id, episode_payload)
                 else:
-                    has_reasoning[1] += 1
+                    populate_from_new_schema(file_name, episode_id, episode_payload)
 
-                for i in raw_dict[file_name][episode_id]["reasoning"].keys():
-                    keys.append(file_name + "_" + str(episode_id) + "_" + i)
-                    reasoning_dict = raw_dict[file_name][episode_id]["reasoning"][i]
-
-                    gripper_lookahead_n = 5  # list this many future positions of the gripper
-                    trajectory_features = raw_dict[file_name][episode_id]["features"]
-
-                    reasoning_dict["gripper"] = ""
-                    if "gripper_position" in trajectory_features.keys():
-                        if trajectory_features["gripper_position"] is not None:
-                            if 0 <= int(i) < len(trajectory_features["gripper_position"]):
-                                future_positions = []
-                                for j in range(gripper_lookahead_n):
-                                    if int(i) + j < len(trajectory_features["gripper_position"]):
-                                        future_positions += trajectory_features["gripper_position"][int(i) + j]
-                                    else:
-                                        future_positions += future_positions[-2:]
-
-                                reasoning_dict["gripper"] = str(future_positions)
-
-                    reasoning_dict["bboxes"] = ""
-                    if "bboxes" in trajectory_features.keys():
-                        if trajectory_features["bboxes"] is not None:
-                            if 0 <= int(i) < len(trajectory_features["bboxes"]):
-                                if len(trajectory_features["bboxes"][int(i)]) > 0:
-                                    boxes_list = trajectory_features["bboxes"][int(i)]
-                                    reasoning_dict["bboxes"] = ", ".join(
-                                        [f"{name} {box!s}" for prob, name, box in boxes_list]
-                                    )
-
-                    values.append(reasoning_dict_to_str(reasoning_dict))
-
-        print("Example reasoning:", keys[0], values[0])
+        if keys:
+            print("Example reasoning:", keys[0], values[0])
+        else:
+            print("No reasoning entries were materialized from the annotations.")
         print("Reasoning presence statistics [# has not, # has]:", has_reasoning)
+
+        if not keys:
+            empty_initializer = tf.lookup.KeyValueTensorInitializer(
+                tf.constant([], dtype=tf.string), tf.constant([], dtype=tf.string)
+            )
+            return tf.lookup.StaticHashTable(empty_initializer, default_value="")
 
         return tf.lookup.StaticHashTable(tf.lookup.KeyValueTensorInitializer(keys, values), default_value="")
 
@@ -261,8 +462,32 @@ def make_dataset_from_rlds(
                 )
             task["language_instruction"] = traj.pop(language_key)
 
-        file_name = traj["traj_metadata"]["episode_metadata"]["file_path"][0]
-        episode_id = traj["traj_metadata"]["episode_metadata"]["episode_id"][0]
+        if "traj_metadata" in traj and "episode_metadata" in traj["traj_metadata"]:
+            episode_metadata = traj["traj_metadata"]["episode_metadata"]
+        elif "episode_metadata" in traj:
+            episode_metadata = traj["episode_metadata"]
+        else:
+            raise ValueError(
+                "Trajectory metadata is missing `episode_metadata`; cannot align reasoning annotations."
+            )
+
+        file_path_tensor = episode_metadata.get("file_path")
+        if file_path_tensor is None:
+            raise ValueError(
+                "Episode metadata does not contain `file_path`; cannot align reasoning annotations."
+            )
+        file_name = tf.reshape(file_path_tensor, [-1])[0]
+
+        episode_id_tensor = None
+        for key in ("episode_id", "demo_id"):
+            if key in episode_metadata:
+                episode_id_tensor = episode_metadata[key]
+                break
+        if episode_id_tensor is None:
+            raise ValueError(
+                "Episode metadata does not provide an identifier (`episode_id`/`demo_id`)."
+            )
+        episode_id = tf.reshape(episode_id_tensor, [-1])[0]
 
         file_names = tf.repeat(file_name, traj_len)
         episode_ids = tf.as_string(tf.repeat(episode_id, traj_len))

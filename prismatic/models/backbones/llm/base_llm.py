@@ -12,6 +12,8 @@ We make this assumption to keep the LLM handling in this codebase relatively lig
 utilities around different types of decoding/generation strategies.
 """
 
+import os
+import re
 import warnings
 from abc import ABC, abstractmethod
 from functools import partial
@@ -23,6 +25,8 @@ from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
 from transformers import AutoConfig, AutoTokenizer, PreTrainedModel, PreTrainedTokenizerBase
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
+from pathlib import Path
+
 from prismatic.models.backbones.llm.prompting import PromptBuilder
 from prismatic.overwatch import initialize_overwatch
 
@@ -31,6 +35,57 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 
 # Initialize Overwatch =>> Wraps `logging.Logger`
 overwatch = initialize_overwatch(__name__)
+
+
+def _sanitize_identifier(identifier: str) -> str:
+    """Convert identifiers to environment-friendly tokens."""
+
+    return re.sub(r"[^A-Z0-9]", "_", identifier.upper())
+
+
+def _coerce_local_repository(path: Path) -> Optional[Path]:
+    """Resolve a repository override path, tolerating pointers to files inside the repo."""
+
+    candidate = path.expanduser()
+    if candidate.is_file():
+        candidate = candidate.parent
+
+    if candidate.is_dir():
+        return candidate
+
+    return None
+
+
+def _resolve_llm_repository(llm_identifier: str, hf_hub_path: str) -> tuple[str, Optional[str]]:
+    """Resolve a local repository override for the provided LLM."""
+
+    attempted: dict[str, str] = {}
+    aliases = (llm_identifier, hf_hub_path)
+    for alias in aliases:
+        env_key = f"EMBODIED_COT_LLM_BACKBONE_{_sanitize_identifier(alias)}"
+        raw_value = os.environ.get(env_key)
+        if raw_value:
+            attempted[env_key] = raw_value
+            candidate = _coerce_local_repository(Path(raw_value))
+            if candidate is not None:
+                return str(candidate), env_key
+
+    shared_override = os.environ.get("EMBODIED_COT_LLM_BACKBONE_PATH")
+    if shared_override:
+        attempted["EMBODIED_COT_LLM_BACKBONE_PATH"] = shared_override
+        candidate = _coerce_local_repository(Path(shared_override))
+        if candidate is not None:
+            return str(candidate), "EMBODIED_COT_LLM_BACKBONE_PATH"
+
+    for env_key, raw_value in attempted.items():
+        overwatch.warning(
+            "Environment override %s=%s was provided but no local repository was found; falling back to `%s`.",
+            env_key,
+            raw_value,
+            hf_hub_path,
+        )
+
+    return hf_hub_path, None
 
 
 # === Abstract Base Class for arbitrary HF LLM Backbones ===
@@ -117,11 +172,26 @@ class HFCausalLLMBackbone(LLMBackbone, ABC):
 
         # Initialize LLM (downloading from HF Hub if necessary) --> `llm_cls` is the actual {Model}ForCausalLM class!
         #   => Note: We're eschewing use of the AutoModel API so that we can be more explicit about LLM-specific details
+        repository_path, override_env = _resolve_llm_repository(llm_backbone_id, hf_hub_path)
+        token_to_use = hf_token if override_env is None else None
+
+        if override_env is not None:
+            overwatch.info(
+                "Loading [bold]%s[/] LLM from local path [underline]`%s`[/] (override via %s)",
+                llm_family,
+                repository_path,
+                override_env,
+                ctx_level=1,
+            )
+        else:
+            overwatch.info(
+                f"Loading [bold]{llm_family}[/] LLM from [underline]`{repository_path}`[/]", ctx_level=1
+            )
+
         if not self.inference_mode:
-            overwatch.info(f"Loading [bold]{llm_family}[/] LLM from [underline]`{hf_hub_path}`[/]", ctx_level=1)
             self.llm = llm_cls.from_pretrained(
-                hf_hub_path,
-                token=hf_token,
+                repository_path,
+                token=token_to_use,
                 use_flash_attention_2=use_flash_attention_2 if not self.inference_mode else False,
                 # The following parameters are set to prevent `UserWarnings` from HF; we want greedy decoding!
                 do_sample=False,
@@ -131,8 +201,8 @@ class HFCausalLLMBackbone(LLMBackbone, ABC):
 
         # [Contract] `inference_mode` means we're loading from a pretrained checkpoint; no need to load base weights!
         else:
-            overwatch.info(f"Building empty [bold]{llm_family}[/] LLM from [underline]`{hf_hub_path}`[/]", ctx_level=1)
-            llm_config = AutoConfig.from_pretrained(hf_hub_path, token=hf_token)
+            overwatch.info(f"Building empty [bold]{llm_family}[/] LLM from [underline]`{repository_path}`[/]", ctx_level=1)
+            llm_config = AutoConfig.from_pretrained(repository_path, token=token_to_use)
             self.llm = llm_cls._from_config(llm_config)
 
         # Lightweight Handling (with extended explanation) for setting some LLM Parameters
@@ -150,7 +220,10 @@ class HFCausalLLMBackbone(LLMBackbone, ABC):
         # Load (Fast) Tokenizer
         overwatch.info(f"Loading [bold]{llm_family}[/] (Fast) Tokenizer via the AutoTokenizer API", ctx_level=1)
         self.tokenizer = AutoTokenizer.from_pretrained(
-            hf_hub_path, model_max_length=self.llm_max_length, token=hf_token, padding_side="right"
+            repository_path,
+            model_max_length=self.llm_max_length,
+            token=token_to_use,
+            padding_side="right",
         )
 
         # Validation =>> Our VLM logic currently operates under the assumption that the tokenization of a new input

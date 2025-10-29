@@ -87,7 +87,8 @@ class OpenVLA(PrismaticVLM):
         @param unnorm_key: Optional dataset name for retrieving un-normalizing statistics; if None, checks that model
                            was trained only on a single dataset, and retrieves those statistics.
 
-        @return Unnormalized (continuous) action vector --> end-effector deltas.
+        @return Tuple[actions, generated_token_ids] where `actions` is the unnormalized (continuous) action vector
+                representing end-effector deltas and `generated_token_ids` are the raw generation tokens.
         """
         image_transform, tokenizer = self.vision_backbone.image_transform, self.llm_backbone.tokenizer
 
@@ -210,6 +211,7 @@ class OpenVLA(PrismaticVLM):
             print("Reasoning:", decoded_tokens)
             if info_dict is not None:
                 info_dict["decoded_tokens"] = decoded_tokens
+                info_dict["generated_ids"] = generated_ids.detach().cpu()
             # fmt: on
 
         # Extract predicted action tokens and translate into (normalized) continuous actions
@@ -226,7 +228,7 @@ class OpenVLA(PrismaticVLM):
             normalized_actions,
         )
 
-        return actions
+        return actions, generated_ids
 
     @staticmethod
     def _check_unnorm_key(norm_stats: Dict, unnorm_key: str) -> str:

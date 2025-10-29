@@ -73,7 +73,7 @@ class TrainConfig:
     seed: int = 7                                                   # Random seed (for reproducibility)
 
     # HF Hub Credentials (for any gated models)
-    hf_token: Union[str, Path] = Path(".hf_token")                  # Environment variable or Path to HF Token
+    hf_token: Optional[Union[str, Path]] = Path(".hf_token")        # Environment variable / Path / None for local weights
 
     # Tracking Parameters
     trackers: Tuple[str, ...] = ("jsonl", "wandb")                  # Trackers to initialize (if W&B, add config!)
@@ -125,7 +125,29 @@ def train(cfg: TrainConfig) -> None:
 
     # Start =>> Build Directories and Set Randomness
     overwatch.info('"Do or do not; there is no try."', ctx_level=1)
-    hf_token = cfg.hf_token.read_text().strip() if isinstance(cfg.hf_token, Path) else os.environ[cfg.hf_token]
+    if isinstance(cfg.hf_token, Path):
+        token_path = cfg.hf_token.expanduser()
+        if token_path.is_file():
+            hf_token: Optional[str] = token_path.read_text().strip()
+        else:
+            overwatch.warning(
+                "HF token path %s was provided but does not exist; proceeding without Hugging Face auth.",
+                token_path,
+            )
+            hf_token = None
+    elif cfg.hf_token is None:
+        hf_token = None
+        overwatch.info("No HF token provided; assuming all artifacts are available locally.")
+    else:
+        env_value = os.environ.get(cfg.hf_token)
+        if env_value is None:
+            overwatch.warning(
+                "HF token environment variable %s is unset; proceeding without Hugging Face auth.",
+                cfg.hf_token,
+            )
+            hf_token = None
+        else:
+            hf_token = env_value
     worker_init_fn = set_global_seed(cfg.seed, get_worker_init_fn=True)
     os.makedirs(run_dir := (cfg.run_root_dir / cfg.run_id), exist_ok=True)
     os.makedirs(cfg.run_root_dir / cfg.run_id / "checkpoints", exist_ok=True)
@@ -139,6 +161,23 @@ def train(cfg: TrainConfig) -> None:
 
     # Load VLA checkpoint (if resuming from training) or Base VLM otherwise (from `cfg.vla.base_vlm` ID or Path)
     #   =>> Note :: Verifies that all parameters are loaded in FP32 on load!
+    base_vlm_override = os.environ.get("EMBODIED_COT_BASE_VLM_PATH")
+    if base_vlm_override is not None and base_vlm_override != "":
+        override_path = Path(base_vlm_override).expanduser()
+        if override_path.exists():
+            overwatch.info(
+                "Overriding base VLM `%s` with local path `%s` from EMBODIED_COT_BASE_VLM_PATH",
+                cfg.vla.base_vlm,
+                override_path,
+            )
+            cfg.vla.base_vlm = override_path
+        else:
+            overwatch.warning(
+                "Environment override EMBODIED_COT_BASE_VLM_PATH=%s does not exist; falling back to `%s`.",
+                override_path,
+                cfg.vla.base_vlm,
+            )
+
     overwatch.info(f"Loading Base VLM `{cfg.vla.base_vlm}` from ID/Path")
     if cfg.pretrained_checkpoint is not None:
         # [Validate] Pretrained Checkpoint `step` and `epoch` should match `resume_step` and `resume_epoch`
